@@ -55,31 +55,33 @@ make clean && make
 
 ## Bảng lệnh Client
 
-| Lệnh | Cú pháp | Mô tả |
-| :--- | :--- | :--- |
-| **Đăng ký** | `/register <user> <pass>` | Đăng ký tài khoản người dùng mới |
-| **Đăng nhập** | `/login <user> <pass>` | Đăng nhập *(tài khoản mẫu: `alice`, `bob`, `charlie`, `david` / pass: `123456`)* |
-| **Hiện diện** | `/online` hoặc `/users` | Xem danh sách người dùng đang online |
-| **Tin nhắn riêng** | `/msg <user> <nội dung>` | Gửi tin nhắn riêng 1-1 cho một người |
-| **Phiên chat 1-1** | `/chat <user>` | Vào chế độ chat trực tiếp 1-1 (thoát bằng `/endchat`) |
-| **Nhóm chat** | `/join <nhóm>` | Tham gia hoặc tạo nhóm chat mới |
-| **Nhắn tin nhóm** | `/group <nhóm> <nội dung>` | Gửi tin nhắn đến toàn bộ thành viên trong nhóm |
-| **Thông tin nhóm** | `/groups` / `/members <nhóm>` | Xem danh sách nhóm / thành viên của một nhóm |
-| **Gửi tập tin** | `/sendfile <user> <đường dẫn>` | Gửi file (tối đa 50MB, kiểm tra mã SHA-256) |
-| **Gửi hình ảnh** | `/sendimg <user> <đường dẫn>` | Gửi ảnh và hiển thị ảnh trên Terminal người nhận |
-| **Lịch sử chat** | `/history <user/nhóm> [số lượng]` | Xem lại lịch sử tin nhắn từ CSDL SQLite3 |
-| **Đăng xuất / Thoát**| `/logout` / `/quit` | Đăng xuất phiên hiện tại / Thoát ứng dụng |
+| Lệnh                  | Cú pháp                           | Mô tả                                                                            |
+| :-------------------- | :-------------------------------- | :------------------------------------------------------------------------------- |
+| **Đăng ký**           | `/register <user> <pass>`         | Đăng ký tài khoản người dùng mới                                                 |
+| **Đăng nhập**         | `/login <user> <pass>`            | Đăng nhập _(tài khoản mẫu: `alice`, `bob`, `charlie`, `david` / pass: `123456`)_ |
+| **Hiện diện**         | `/online` hoặc `/users`           | Xem danh sách người dùng đang online                                             |
+| **Tin nhắn riêng**    | `/msg <user> <nội dung>`          | Gửi tin nhắn riêng 1-1 cho một người                                             |
+| **Phiên chat 1-1**    | `/chat <user>`                    | Vào chế độ chat trực tiếp 1-1 (thoát bằng `/endchat`)                            |
+| **Nhóm chat**         | `/join <nhóm>`                    | Tham gia hoặc tạo nhóm chat mới                                                  |
+| **Nhắn tin nhóm**     | `/group <nhóm> <nội dung>`        | Gửi tin nhắn đến toàn bộ thành viên trong nhóm                                   |
+| **Thông tin nhóm**    | `/groups` / `/members <nhóm>`     | Xem danh sách nhóm / thành viên của một nhóm                                     |
+| **Gửi tập tin**       | `/sendfile <user> <đường dẫn>`    | Gửi file (tối đa 50MB, kiểm tra mã SHA-256)                                      |
+| **Gửi hình ảnh**      | `/sendimg <user> <đường dẫn>`     | Gửi ảnh và hiển thị ảnh trên Terminal người nhận                                 |
+| **Lịch sử chat**      | `/history <user/nhóm> [số lượng]` | Xem lại lịch sử tin nhắn từ CSDL SQLite3                                         |
+| **Đăng xuất / Thoát** | `/logout` / `/quit`               | Đăng xuất phiên hiện tại / Thoát ứng dụng                                        |
 
 ---
 
 ## Kiểm thử tự động (Testing)
 
 Chạy bộ kiểm thử tự động toàn diện 20 kịch bản:
+
 ```bash
 python3 tests/test_chatapp_v2.py
 ```
 
 Kiểm thử chịu tải đồng thời (50 clients ngắt kết nối ngẫu nhiên):
+
 ```bash
 python3 tests/stress_test.py
 ```
@@ -89,5 +91,3 @@ python3 tests/stress_test.py
 ## Tài liệu chi tiết
 
 - [Hướng dẫn thiết lập từ A-Z (Getting Started)](docs/getting-started.md)
-- [Phân tích sự cố mạng & Giải pháp kiến trúc](issue.md)
-- [Kế hoạch chi tiết các mốc phát triển (Plan Tasks)](plan_tasks.md)
