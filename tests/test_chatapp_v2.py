@@ -26,6 +26,7 @@ Test Coverage:
  20. Orphaned Transfer Cleanup on Abrupt Disconnect (Memory/FD leak prevention)
 """
 
+import select
 import socket
 import time
 import subprocess
@@ -67,6 +68,17 @@ def recv_line(s, timeout=1.2):
     s.settimeout(timeout)
     data = b""
     while b"\n" not in data:
+        try:
+            chunk = s.recv(2048)
+            if not chunk:
+                break
+            data += chunk
+        except socket.timeout:
+            break
+    while True:
+        ready, _, _ = select.select([s], [], [], 0.06)
+        if not ready:
+            break
         try:
             chunk = s.recv(2048)
             if not chunk:

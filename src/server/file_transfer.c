@@ -1,332 +1,354 @@
-/* ============================================================
- * src/server/file_transfer.c
- * Server-side non-blocking chunked file & image transfer routing.
- *
- * Task 4.1: Hybrid Chunk-based framing, transfer session management,
- *           size check, Base64 chunk relay, SHA-256 verification,
- *           and SQLite3 file_transfers record persistence.
- * ============================================================ */
+// Luồng truyền file/ảnh phía Server theo kiểu relay từng chunk:
+// Server KHÔNG giữ nội dung file trên RAM hay đĩa, chỉ cấp transfer_id, kiểm
+// tra quyền/dung lượng rồi chuyển tiếp thẳng từng chunk Base64 từ người gửi
+// sang người nhận (hoặc cả nhóm).
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
 #include <time.h>
 
-#include "../../include/server.h"
-#include "../../include/protocol.h"
 #include "../../include/crypto_utils.h"
+#include "../../include/protocol.h"
+#include "../../include/server.h"
 
-/* Global file transfer sessions pool */
 FileTransferSession g_file_transfers[MAX_FILE_TRANSFERS];
-
-/* Counter for unique transfer_id generation */
 static unsigned long g_transfer_counter = 1000;
 
 void init_file_transfers(void) {
-    memset(g_file_transfers, 0, sizeof(g_file_transfers));
+  memset(g_file_transfers, 0, sizeof(g_file_transfers));
 }
 
-FileTransferSession* find_file_transfer(const char *transfer_id) {
-    if (!transfer_id || strlen(transfer_id) == 0) return NULL;
-    for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
-        if (g_file_transfers[i].in_use && strcmp(g_file_transfers[i].transfer_id, transfer_id) == 0) {
-            return &g_file_transfers[i];
-        }
-    }
+FileTransferSession *find_file_transfer(const char *transfer_id) {
+  if (!transfer_id || strlen(transfer_id) == 0)
     return NULL;
+  for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
+    if (g_file_transfers[i].in_use &&
+        strcmp(g_file_transfers[i].transfer_id, transfer_id) == 0) {
+      return &g_file_transfers[i];
+    }
+  }
+  return NULL;
 }
 
-FileTransferSession* create_file_transfer(const char *sender, const char *target, bool is_group,
-                                         const char *filename, long filesize,
-                                         const char *sha256, bool is_image) {
-    for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
-        if (!g_file_transfers[i].in_use) {
-            FileTransferSession *s = &g_file_transfers[i];
-            memset(s, 0, sizeof(FileTransferSession));
-            s->in_use = true;
-            snprintf(s->transfer_id, sizeof(s->transfer_id), "TR_%lu_%d", ++g_transfer_counter, rand() % 9000 + 1000);
-            safe_copy(s->sender, sender, sizeof(s->sender));
-            safe_copy(s->target, target, sizeof(s->target));
-            s->is_group = is_group;
-            safe_copy(s->filename, filename, sizeof(s->filename));
-            s->filesize = filesize;
-            safe_copy(s->sha256, sha256 ? sha256 : "", sizeof(s->sha256));
-            s->is_image = is_image;
-            s->total_chunks = (int)((filesize + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE);
-            s->received_chunks = 0;
-            s->started_at = time(NULL);
-            return s;
-        }
+FileTransferSession *create_file_transfer(const char *sender,
+                                          const char *target, bool is_group,
+                                          const char *filename, long filesize,
+                                          const char *sha256, bool is_image) {
+  for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
+    if (!g_file_transfers[i].in_use) {
+      FileTransferSession *s = &g_file_transfers[i];
+      memset(s, 0, sizeof(FileTransferSession));
+      s->in_use = true;
+      // Tạo mã phiên duy nhất bằng biến đếm tăng dần + số ngẫu nhiên
+      snprintf(s->transfer_id, sizeof(s->transfer_id), "TR_%lu_%d",
+               ++g_transfer_counter, rand() % 9000 + 1000);
+      safe_copy(s->sender, sender, sizeof(s->sender));
+      safe_copy(s->target, target, sizeof(s->target));
+      s->is_group = is_group;
+      safe_copy(s->filename, filename, sizeof(s->filename));
+      s->filesize = filesize;
+      safe_copy(s->sha256, sha256 ? sha256 : "", sizeof(s->sha256));
+      s->is_image = is_image;
+      s->total_chunks = (int)((filesize + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE);
+      s->received_chunks = 0;
+      s->started_at = time(NULL);
+      return s;
     }
-    return NULL;
+  }
+  return NULL;
 }
 
 void remove_file_transfer(const char *transfer_id) {
-    FileTransferSession *s = find_file_transfer(transfer_id);
-    if (s) {
-        s->in_use = false;
-        memset(s, 0, sizeof(FileTransferSession));
-    }
+  FileTransferSession *s = find_file_transfer(transfer_id);
+  if (s) {
+    s->in_use = false;
+    memset(s, 0, sizeof(FileTransferSession));
+  }
 }
 
-/* ============================================================
- * cleanup_user_file_transfers – Abort & cleanup all transfers
- * associated with a user when they disconnect or logout.
- * Task 6.2: Resource & FD leak prevention.
- * ============================================================ */
+// Dọn dẹp mọi phiên truyền file liên quan khi người gửi hoặc người nhận bị rớt
+// mạng giữa chừng, tránh chiếm slot trong g_file_transfers vĩnh viễn và báo cho
+// đầu kia biết để hủy.
 void cleanup_user_file_transfers(const char *username) {
-    if (!username || strlen(username) == 0) return;
-    for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
-        if (g_file_transfers[i].in_use) {
-            if (strcmp(g_file_transfers[i].sender, username) == 0) {
-                if (!g_file_transfers[i].is_group) {
-                    ClientSession *rec = find_client_by_name(g_file_transfers[i].target);
-                    if (rec) {
-                        send_to_fd(rec->sockfd, "%s Transfer '%s' aborted: sender '%s' disconnected",
-                                   RESP_ERR, g_file_transfers[i].transfer_id, username);
-                    }
-                }
-                g_file_transfers[i].in_use = false;
-                memset(&g_file_transfers[i], 0, sizeof(FileTransferSession));
-            } else if (!g_file_transfers[i].is_group && strcmp(g_file_transfers[i].target, username) == 0) {
-                ClientSession *snd = find_client_by_name(g_file_transfers[i].sender);
-                if (snd) {
-                    send_to_fd(snd->sockfd, "%s Transfer '%s' aborted: recipient '%s' disconnected",
-                               RESP_ERR, g_file_transfers[i].transfer_id, username);
-                }
-                g_file_transfers[i].in_use = false;
-                memset(&g_file_transfers[i], 0, sizeof(FileTransferSession));
-            }
+  if (!username || strlen(username) == 0)
+    return;
+  for (int i = 0; i < MAX_FILE_TRANSFERS; i++) {
+    if (g_file_transfers[i].in_use) {
+      if (strcmp(g_file_transfers[i].sender, username) == 0) {
+        if (!g_file_transfers[i].is_group) {
+          ClientSession *rec = find_client_by_name(g_file_transfers[i].target);
+          if (rec) {
+            send_to_fd(rec->sockfd,
+                       "%s Transfer '%s' aborted: sender '%s' disconnected",
+                       RESP_ERR, g_file_transfers[i].transfer_id, username);
+          }
         }
+        g_file_transfers[i].in_use = false;
+        memset(&g_file_transfers[i], 0, sizeof(FileTransferSession));
+      } else if (!g_file_transfers[i].is_group &&
+                 strcmp(g_file_transfers[i].target, username) == 0) {
+        ClientSession *snd = find_client_by_name(g_file_transfers[i].sender);
+        if (snd) {
+          send_to_fd(snd->sockfd,
+                     "%s Transfer '%s' aborted: recipient '%s' disconnected",
+                     RESP_ERR, g_file_transfers[i].transfer_id, username);
+        }
+        g_file_transfers[i].in_use = false;
+        memset(&g_file_transfers[i], 0, sizeof(FileTransferSession));
+      }
     }
+  }
 }
 
-/* ============================================================
- * handle_file_init
- * Syntax: FILE_INIT <target> <filename> <filesize> <sha256> <is_image>
- * ============================================================ */
+// Bước 1: FILE_INIT <target> <filename> <filesize> <sha256> <is_image>
+// Kiểm tra dung lượng, quyền gửi, tạo phiên rồi trả FILE_READY cho người gửi và
+// FILE_INCOMING cho người nhận.
 void handle_file_init(ClientSession *session, char *args) {
-    char target[MAX_NAME_LEN] = {0};
-    char filename[MAX_FILENAME_LEN] = {0};
-    long filesize = 0;
-    char sha256[SHA256_HEX_LEN + 1] = {0};
-    int is_image = 0;
+  char target[MAX_NAME_LEN] = {0};
+  char filename[MAX_FILENAME_LEN] = {0};
+  long filesize = 0;
+  char sha256[SHA256_HEX_LEN + 1] = {0};
+  int is_image = 0;
 
-    if (sscanf(args, "%31s %127s %ld %64s %d", target, filename, &filesize, sha256, &is_image) < 4) {
-        send_to_fd(session->sockfd, "%s Usage: FILE_INIT <target> <filename> <filesize> <sha256> [is_image]", RESP_ERR);
-        return;
+  if (sscanf(args, "%31s %127s %ld %64s %d", target, filename, &filesize,
+             sha256, &is_image) < 4) {
+    send_to_fd(session->sockfd,
+               "%s Usage: FILE_INIT <target> <filename> <filesize> <sha256> "
+               "[is_image]",
+               RESP_ERR);
+    return;
+  }
+
+  if (filesize <= 0 || filesize > MAX_FILE_SIZE) {
+    send_to_fd(session->sockfd,
+               "%s File size exceeds maximum allowed limit (50MB)", RESP_ERR);
+    return;
+  }
+
+  bool is_group = false;
+  ClientSession *recipient = NULL;
+  Group *grp = NULL;
+
+  // Ưu tiên kiểm tra target có phải tên nhóm không, nếu không mới coi là
+  // username 1-1
+  grp = find_group(target);
+  if (grp || db_group_exists(target)) {
+    is_group = true;
+    if (!is_group_member(grp, session->username) &&
+        !db_is_group_member(target, session->username)) {
+      send_to_fd(session->sockfd, "%s You must join group '%s' first", RESP_ERR,
+                 target);
+      return;
     }
-
-    /* Check file size limit (50MB) */
-    if (filesize <= 0 || filesize > MAX_FILE_SIZE) {
-        send_to_fd(session->sockfd, "%s File size exceeds maximum allowed limit (50MB)", RESP_ERR);
-        return;
+  } else {
+    if (strcmp(target, session->username) == 0) {
+      send_to_fd(session->sockfd, "%s Cannot send file to yourself", RESP_ERR);
+      return;
     }
+    recipient = find_client_by_name(target);
+    if (!recipient) {
+      send_to_fd(session->sockfd, "%s User '%s' is not online to receive file",
+                 RESP_ERR, target);
+      return;
+    }
+  }
 
-    bool is_group = false;
-    ClientSession *recipient = NULL;
-    Group *grp = NULL;
+  // Cắt bỏ phần đường dẫn thư mục trong tên file để hạn chế Path Traversal cơ
+  // bản
+  char *clean_name = strrchr(filename, '/');
+  if (!clean_name)
+    clean_name = strrchr(filename, '\\');
+  if (clean_name)
+    clean_name++;
+  else
+    clean_name = filename;
 
-    /* Check if target is a group */
-    grp = find_group(target);
-    if (grp || db_group_exists(target)) {
-        is_group = true;
-        if (!is_group_member(grp, session->username) && !db_is_group_member(target, session->username)) {
-            send_to_fd(session->sockfd, "%s You must join group '%s' first", RESP_ERR, target);
-            return;
+  FileTransferSession *transfer =
+      create_file_transfer(session->username, target, is_group, clean_name,
+                           filesize, sha256, is_image != 0);
+  if (!transfer) {
+    send_to_fd(session->sockfd, "%s Server file transfer limit reached",
+               RESP_ERR);
+    return;
+  }
+
+  // Ghi log phiên truyền file trạng thái PENDING vào SQLite để theo dõi lịch sử
+  if (g_db) {
+    const char *sql =
+        "INSERT OR REPLACE INTO file_transfers "
+        "(transfer_id, sender, receiver, filename, filesize, sha256, status, "
+        "created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'PENDING', CURRENT_TIMESTAMP);";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, transfer->transfer_id, -1, SQLITE_STATIC);
+      sqlite3_bind_text(stmt, 2, session->username, -1, SQLITE_STATIC);
+      sqlite3_bind_text(stmt, 3, target, -1, SQLITE_STATIC);
+      sqlite3_bind_text(stmt, 4, clean_name, -1, SQLITE_STATIC);
+      sqlite3_bind_int64(stmt, 5, filesize);
+      sqlite3_bind_text(stmt, 6, sha256, -1, SQLITE_STATIC);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+  }
+
+  send_to_fd(session->sockfd, "%s %s %s %d", RESP_OK, RESP_FILE_READY,
+             transfer->transfer_id, MAX_CHUNK_SIZE);
+
+  if (!is_group && recipient) {
+    send_to_fd(recipient->sockfd, "%s %s %s %s %ld %s %d", RESP_FILE_INCOMING,
+               transfer->transfer_id, session->username, clean_name, filesize,
+               sha256, is_image);
+  } else if (is_group && grp) {
+    for (int i = 0; i < grp->member_count; i++) {
+      if (strcmp(grp->members[i], session->username) != 0) {
+        ClientSession *mem = find_client_by_name(grp->members[i]);
+        if (mem) {
+          send_to_fd(mem->sockfd, "%s %s %s %s %ld %s %d", RESP_FILE_INCOMING,
+                     transfer->transfer_id, session->username, clean_name,
+                     filesize, sha256, is_image);
         }
-    } else {
-        /* 1-on-1 target check */
-        if (strcmp(target, session->username) == 0) {
-            send_to_fd(session->sockfd, "%s Cannot send file to yourself", RESP_ERR);
-            return;
-        }
-        recipient = find_client_by_name(target);
-        if (!recipient) {
-            send_to_fd(session->sockfd, "%s User '%s' is not online to receive file", RESP_ERR, target);
-            return;
-        }
+      }
     }
+  }
 
-    /* Sanitize filename: strip directory path */
-    char *clean_name = strrchr(filename, '/');
-    if (!clean_name) clean_name = strrchr(filename, '\\');
-    if (clean_name) clean_name++;
-    else clean_name = filename;
-
-    FileTransferSession *transfer = create_file_transfer(session->username, target, is_group,
-                                                         clean_name, filesize, sha256, is_image != 0);
-    if (!transfer) {
-        send_to_fd(session->sockfd, "%s Server file transfer limit reached", RESP_ERR);
-        return;
-    }
-
-    /* Save pending transfer in SQLite database */
-    if (g_db) {
-        const char *sql = "INSERT OR REPLACE INTO file_transfers "
-                          "(transfer_id, sender, receiver, filename, filesize, sha256, status, created_at) "
-                          "VALUES (?, ?, ?, ?, ?, ?, 'PENDING', CURRENT_TIMESTAMP);";
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, transfer->transfer_id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 2, session->username, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 3, target, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 4, clean_name, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(stmt, 5, filesize);
-            sqlite3_bind_text(stmt, 6, sha256, -1, SQLITE_STATIC);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
-    }
-
-    /* Notify sender: ready to accept chunks */
-    send_to_fd(session->sockfd, "%s %s %s %d", RESP_OK, RESP_FILE_READY, transfer->transfer_id, MAX_CHUNK_SIZE);
-
-    /* Notify receiver(s) */
-    if (!is_group && recipient) {
-        send_to_fd(recipient->sockfd, "%s %s %s %s %ld %s %d",
-                   RESP_FILE_INCOMING, transfer->transfer_id, session->username,
-                   clean_name, filesize, sha256, is_image);
-    } else if (is_group && grp) {
-        for (int i = 0; i < grp->member_count; i++) {
-            if (strcmp(grp->members[i], session->username) != 0) {
-                ClientSession *mem = find_client_by_name(grp->members[i]);
-                if (mem) {
-                    send_to_fd(mem->sockfd, "%s %s %s %s %ld %s %d",
-                               RESP_FILE_INCOMING, transfer->transfer_id, session->username,
-                               clean_name, filesize, sha256, is_image);
-                }
-            }
-        }
-    }
-
-    printf("[Server] File transfer initiated: id=%s (%s -> %s, %s, %ld bytes, %s)\n",
-           transfer->transfer_id, session->username, target, clean_name, filesize, is_image ? "IMAGE" : "FILE");
+  printf(
+      "[Server] File transfer initiated: id=%s (%s -> %s, %s, %ld bytes, %s)\n",
+      transfer->transfer_id, session->username, target, clean_name, filesize,
+      is_image ? "IMAGE" : "FILE");
 }
 
-/* ============================================================
- * handle_file_chunk
- * Syntax: FILE_CHUNK <transfer_id> <seq_num> <base64_data>
- * ============================================================ */
+// Bước 2: FILE_CHUNK <transfer_id> <seq_num> <base64_data>
+// Đảm bảo đúng chính chủ sender mới được đẩy chunk vào transfer_id này, sau đó
+// relay ngay.
 void handle_file_chunk(ClientSession *session, char *args) {
-    char transfer_id[MAX_TRANSFER_ID_LEN] = {0};
-    int seq_num = 0;
-    int offset = 0;
+  char transfer_id[MAX_TRANSFER_ID_LEN] = {0};
+  int seq_num = 0;
+  int offset = 0;
 
-    if (sscanf(args, "%31s %d%n", transfer_id, &seq_num, &offset) < 2) {
-        send_to_fd(session->sockfd, "%s Usage: FILE_CHUNK <transfer_id> <seq_num> <base64_data>", RESP_ERR);
-        return;
+  // Dùng %n để lấy vị trí kết thúc của seq_num -> tránh copy lại nguyên chuỗi
+  // Base64 dài
+  if (sscanf(args, "%31s %d%n", transfer_id, &seq_num, &offset) < 2) {
+    send_to_fd(session->sockfd,
+               "%s Usage: FILE_CHUNK <transfer_id> <seq_num> <base64_data>",
+               RESP_ERR);
+    return;
+  }
+
+  char *b64_data = trim_whitespace(args + offset);
+  if (strlen(b64_data) == 0)
+    return;
+
+  FileTransferSession *transfer = find_file_transfer(transfer_id);
+  if (!transfer) {
+    send_to_fd(session->sockfd, "%s Invalid or expired transfer_id '%s'",
+               RESP_ERR, transfer_id);
+    return;
+  }
+
+  if (strcmp(transfer->sender, session->username) != 0) {
+    send_to_fd(session->sockfd, "%s Permission denied on transfer_id '%s'",
+               RESP_ERR, transfer_id);
+    return;
+  }
+
+  transfer->received_chunks++;
+
+  if (!transfer->is_group) {
+    ClientSession *recipient = find_client_by_name(transfer->target);
+    if (recipient) {
+      send_to_fd(recipient->sockfd, "%s %s %d %s", RESP_FILE_CHUNK, transfer_id,
+                 seq_num, b64_data);
     }
-
-    char *b64_data = trim_whitespace(args + offset);
-    if (strlen(b64_data) == 0) return;
-
-    FileTransferSession *transfer = find_file_transfer(transfer_id);
-    if (!transfer) {
-        send_to_fd(session->sockfd, "%s Invalid or expired transfer_id '%s'", RESP_ERR, transfer_id);
-        return;
-    }
-
-    if (strcmp(transfer->sender, session->username) != 0) {
-        send_to_fd(session->sockfd, "%s Permission denied on transfer_id '%s'", RESP_ERR, transfer_id);
-        return;
-    }
-
-    transfer->received_chunks++;
-
-    /* Relay chunk directly to receiver(s) without buffering entire file in server memory */
-    if (!transfer->is_group) {
-        ClientSession *recipient = find_client_by_name(transfer->target);
-        if (recipient) {
-            send_to_fd(recipient->sockfd, "%s %s %d %s",
-                       RESP_FILE_CHUNK, transfer_id, seq_num, b64_data);
+  } else {
+    Group *grp = find_group(transfer->target);
+    if (grp) {
+      for (int i = 0; i < grp->member_count; i++) {
+        if (strcmp(grp->members[i], session->username) != 0) {
+          ClientSession *mem = find_client_by_name(grp->members[i]);
+          if (mem) {
+            send_to_fd(mem->sockfd, "%s %s %d %s", RESP_FILE_CHUNK, transfer_id,
+                       seq_num, b64_data);
+          }
         }
-    } else {
-        Group *grp = find_group(transfer->target);
-        if (grp) {
-            for (int i = 0; i < grp->member_count; i++) {
-                if (strcmp(grp->members[i], session->username) != 0) {
-                    ClientSession *mem = find_client_by_name(grp->members[i]);
-                    if (mem) {
-                        send_to_fd(mem->sockfd, "%s %s %d %s",
-                                   RESP_FILE_CHUNK, transfer_id, seq_num, b64_data);
-                    }
-                }
-            }
-        }
+      }
     }
+  }
 }
 
-/* ============================================================
- * handle_file_end
- * Syntax: FILE_END <transfer_id>
- * ============================================================ */
+// Bước 3: FILE_END <transfer_id>
+// Báo người nhận hoàn tất kèm mã SHA-256 để client tự kiểm tra toàn vẹn, cập
+// nhật DB và giải phóng slot.
 void handle_file_end(ClientSession *session, char *args) {
-    char transfer_id[MAX_TRANSFER_ID_LEN] = {0};
-    if (sscanf(args, "%31s", transfer_id) != 1) {
-        send_to_fd(session->sockfd, "%s Usage: FILE_END <transfer_id>", RESP_ERR);
-        return;
-    }
+  char transfer_id[MAX_TRANSFER_ID_LEN] = {0};
+  if (sscanf(args, "%31s", transfer_id) != 1) {
+    send_to_fd(session->sockfd, "%s Usage: FILE_END <transfer_id>", RESP_ERR);
+    return;
+  }
 
-    FileTransferSession *transfer = find_file_transfer(transfer_id);
-    if (!transfer) {
-        send_to_fd(session->sockfd, "%s Invalid transfer_id '%s'", RESP_ERR, transfer_id);
-        return;
-    }
+  FileTransferSession *transfer = find_file_transfer(transfer_id);
+  if (!transfer) {
+    send_to_fd(session->sockfd, "%s Invalid transfer_id '%s'", RESP_ERR,
+               transfer_id);
+    return;
+  }
 
-    if (strcmp(transfer->sender, session->username) != 0) {
-        send_to_fd(session->sockfd, "%s Permission denied on transfer_id '%s'", RESP_ERR, transfer_id);
-        return;
-    }
+  if (strcmp(transfer->sender, session->username) != 0) {
+    send_to_fd(session->sockfd, "%s Permission denied on transfer_id '%s'",
+               RESP_ERR, transfer_id);
+    return;
+  }
 
-    /* Notify receiver(s) of completion with original checksum */
-    if (!transfer->is_group) {
-        ClientSession *recipient = find_client_by_name(transfer->target);
-        if (recipient) {
-            send_to_fd(recipient->sockfd, "%s %s %s",
-                       RESP_FILE_DONE, transfer_id, transfer->sha256);
+  if (!transfer->is_group) {
+    ClientSession *recipient = find_client_by_name(transfer->target);
+    if (recipient) {
+      send_to_fd(recipient->sockfd, "%s %s %s", RESP_FILE_DONE, transfer_id,
+                 transfer->sha256);
+    }
+  } else {
+    Group *grp = find_group(transfer->target);
+    if (grp) {
+      for (int i = 0; i < grp->member_count; i++) {
+        if (strcmp(grp->members[i], session->username) != 0) {
+          ClientSession *mem = find_client_by_name(grp->members[i]);
+          if (mem) {
+            send_to_fd(mem->sockfd, "%s %s %s", RESP_FILE_DONE, transfer_id,
+                       transfer->sha256);
+          }
         }
-    } else {
-        Group *grp = find_group(transfer->target);
-        if (grp) {
-            for (int i = 0; i < grp->member_count; i++) {
-                if (strcmp(grp->members[i], session->username) != 0) {
-                    ClientSession *mem = find_client_by_name(grp->members[i]);
-                    if (mem) {
-                        send_to_fd(mem->sockfd, "%s %s %s",
-                                   RESP_FILE_DONE, transfer_id, transfer->sha256);
-                    }
-                }
-            }
-        }
+      }
+    }
+  }
+
+  if (g_db) {
+    const char *sql_up =
+        "UPDATE file_transfers SET status = 'COMPLETED' WHERE transfer_id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql_up, -1, &stmt, NULL) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, transfer_id, -1, SQLITE_STATIC);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
     }
 
-    /* Update database transfer status and log message */
-    if (g_db) {
-        const char *sql_up = "UPDATE file_transfers SET status = 'COMPLETED' WHERE transfer_id = ?;";
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(g_db, sql_up, -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, transfer_id, -1, SQLITE_STATIC);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
+    // Lưu thêm 1 bản ghi tóm tắt vào bảng messages để lúc xem /history vẫn thấy
+    // đã gửi file gì
+    char msg_content[256];
+    snprintf(msg_content, sizeof(msg_content), "[%s: %s (%ld bytes)]",
+             transfer->is_image ? "IMAGE" : "FILE", transfer->filename,
+             transfer->filesize);
+    db_save_message(transfer->sender,
+                    transfer->is_group ? NULL : transfer->target,
+                    transfer->is_group ? transfer->target : NULL, msg_content,
+                    transfer->is_image ? "IMAGE" : "FILE", 1);
+  }
 
-        /* Save transfer record in messages table */
-        char msg_content[256];
-        snprintf(msg_content, sizeof(msg_content), "[%s: %s (%ld bytes)]",
-                 transfer->is_image ? "IMAGE" : "FILE", transfer->filename, transfer->filesize);
-        db_save_message(transfer->sender,
-                        transfer->is_group ? NULL : transfer->target,
-                        transfer->is_group ? transfer->target : NULL,
-                        msg_content,
-                        transfer->is_image ? "IMAGE" : "FILE", 1);
-    }
+  send_to_fd(session->sockfd, "%s File '%s' transfer completed (%d chunks)",
+             RESP_OK, transfer->filename, transfer->received_chunks);
 
-    send_to_fd(session->sockfd, "%s File '%s' transfer completed (%d chunks)",
-               RESP_OK, transfer->filename, transfer->received_chunks);
+  printf("[Server] File transfer completed: id=%s (%s -> %s, %s)\n",
+         transfer->transfer_id, transfer->sender, transfer->target,
+         transfer->filename);
 
-    printf("[Server] File transfer completed: id=%s (%s -> %s, %s)\n",
-           transfer->transfer_id, transfer->sender, transfer->target, transfer->filename);
-
-    remove_file_transfer(transfer_id);
+  remove_file_transfer(transfer_id);
 }
