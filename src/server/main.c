@@ -1,6 +1,6 @@
-// Điểm vào của Server: mở TCP socket, chạy vòng lặp đơn luồng select() phục vụ
-// nhiều client, quét heartbeat định kỳ và dọn dẹp kết nối sạch sẽ khi nhận
-// Ctrl+C (SIGINT/SIGTERM).
+// Điểm vào của Server: mở TCP socket bọc TLS 1.3 (OpenSSL), chạy vòng lặp đơn
+// luồng select() với non-blocking TLS handshake, quét heartbeat định kỳ và dọn
+// dẹp kết nối sạch sẽ khi nhận Ctrl+C (SIGINT/SIGTERM).
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -21,15 +21,54 @@
 // và vòng lặp chính, tránh bị compiler tối ưu hóa (cache vào thanh ghi) khi
 // biên dịch với -O2.
 volatile sig_atomic_t g_running = 1;
+SSL_CTX *g_ssl_ctx = NULL;
 
 static void sigint_handler(int sig) {
   (void)sig;
   g_running = 0;
 }
 
-// Quét toàn bộ client đang kết nối để xử lý kết nối chết ngầm (half-open):
-// - Im lặng quá HEARTBEAT_TIMEOUT_SEC (45s) -> đá kết nối, giải phóng slot.
-// - Im lặng từ HEARTBEAT_INTERVAL_SEC (15s) trở lên -> bắn 1 gói PING thăm dò.
+// Thúc đẩy bước bắt tay TLS 1.3 kiểu non-blocking cho 1 slot.
+// Trả về true nếu handshake hoàn tất và sẵn sàng nhận lệnh ứng dụng.
+static bool drive_tls_handshake(int slot) {
+  ClientSession *session = &g_clients[slot];
+  if (session->sockfd <= 0 || !session->ssl || session->tls_ready)
+    return session->tls_ready;
+
+  int ret = SSL_accept(session->ssl);
+  if (ret == 1) {
+    session->tls_ready = true;
+    session->tls_want_write = false;
+    session->last_active = time(NULL);
+    printf("[Server] TLS established fd=%d (%s, %s)\n", session->sockfd,
+           SSL_get_version(session->ssl), SSL_get_cipher_name(session->ssl));
+    send_to_fd(session->sockfd,
+               "%s Welcome to Chat Server! Please REGISTER or LOGIN.",
+               RESP_NOTICE);
+    return true;
+  }
+
+  int ssl_err = SSL_get_error(session->ssl, ret);
+  if (ssl_err == SSL_ERROR_WANT_READ) {
+    session->tls_want_write = false;
+    return false;
+  }
+  if (ssl_err == SSL_ERROR_WANT_WRITE) {
+    session->tls_want_write = true;
+    return false;
+  }
+
+  fprintf(stderr, "[Server] TLS handshake failed on fd=%d (ssl_err=%d)\n",
+          session->sockfd, ssl_err);
+  tls_print_errors("SSL_accept");
+  disconnect_client(slot);
+  return false;
+}
+
+// Quét toàn bộ client đang kết nối để xử lý:
+// - Client treo ở bước bắt tay TLS quá TLS_HANDSHAKE_TIMEOUT_SEC (15s) -> đá.
+// - Client đã thiết lập TLS im lặng quá HEARTBEAT_TIMEOUT_SEC (45s) -> đá.
+// - Client im lặng từ HEARTBEAT_INTERVAL_SEC (15s) trở lên -> bắn gói PING.
 static void check_heartbeats(void) {
   time_t now = time(NULL);
   for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -37,6 +76,16 @@ static void check_heartbeats(void) {
       continue;
 
     double idle_sec = difftime(now, g_clients[i].last_active);
+
+    if (!g_clients[i].tls_ready) {
+      if (idle_sec >= TLS_HANDSHAKE_TIMEOUT_SEC) {
+        printf("[TLS] Client fd=%d handshake timed out (%.0fs). "
+               "Disconnecting.\n",
+               g_clients[i].sockfd, idle_sec);
+        disconnect_client(i);
+      }
+      continue;
+    }
 
     if (idle_sec >= HEARTBEAT_TIMEOUT_SEC) {
       printf("[Heartbeat] Client fd=%d (%s) timed out (%.0fs idle). "
@@ -56,42 +105,58 @@ static void check_heartbeats(void) {
 }
 
 // Tắt server an toàn: báo trước cho tất cả client đang online rồi mới đóng từng
-// socket và đóng SQLite, tránh để file DB bị dở dang hoặc client treo chờ dữ
-// liệu.
+// phiên TLS, đóng socket, giải phóng SSL_CTX và đóng SQLite.
 static void graceful_shutdown(int listen_fd) {
   printf("\n[Server] Caught SIGINT – initiating graceful shutdown...\n");
 
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (g_clients[i].sockfd > 0) {
-      send_to_fd(g_clients[i].sockfd, "%s Server is shutting down. Goodbye!",
-                 RESP_SERVER_SHUTDOWN);
+      if (g_clients[i].tls_ready) {
+        send_to_fd(g_clients[i].sockfd, "%s Server is shutting down. Goodbye!",
+                   RESP_SERVER_SHUTDOWN);
+      }
       disconnect_client(i);
     }
   }
 
   close(listen_fd);
+  if (g_ssl_ctx) {
+    SSL_CTX_free(g_ssl_ctx);
+    g_ssl_ctx = NULL;
+  }
   db_close();
   printf("[Server] All connections closed. Server stopped.\n");
 }
 
 int main(int argc, char *argv[]) {
   int port = DEFAULT_PORT;
-  if (argc >= 2) {
-    port = atoi(argv[1]);
-    if (port <= 0 || port > 65535) {
-      fprintf(stderr, "Error: Invalid port number %s\n", argv[1]);
+  const char *cert_path = DEFAULT_TLS_CERT_PATH;
+  const char *key_path = DEFAULT_TLS_KEY_PATH;
+
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) {
+      cert_path = argv[++i];
+    } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+      key_path = argv[++i];
+    } else if (argv[i][0] != '-') {
+      port = atoi(argv[i]);
+      if (port <= 0 || port > 65535) {
+        fprintf(stderr, "Error: Invalid port number %s\n", argv[i]);
+        return EXIT_FAILURE;
+      }
+    } else {
+      fprintf(stderr, "Usage: %s [port] [--cert <path>] [--key <path>]\n",
+              argv[0]);
       return EXIT_FAILURE;
     }
   }
 
   // Bắt buộc bỏ qua SIGPIPE trên Linux: nếu client đóng socket ngang mà server
-  // vẫn gọi send(), mặc định OS sẽ giết chết tiến trình server. Khi bỏ qua,
-  // send() chỉ trả -1 (errno = EPIPE).
+  // vẫn gọi SSL_write(), mặc định OS sẽ giết chết tiến trình server.
   signal(SIGPIPE, SIG_IGN);
 
-  // Dùng sigaction thay cho signal() để hành vi nhất quán trên Linux và KHÔNG
-  // đặt SA_RESTART, nhờ đó khi bấm Ctrl+C lúc đang chờ trong select(), select()
-  // sẽ thoát ra ngay với EINTR.
+  // Dùng sigaction thay cho signal() và KHÔNG đặt SA_RESTART để Ctrl+C đánh
+  // thức select() ngay lập tức với EINTR.
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = sigint_handler;
@@ -103,15 +168,28 @@ int main(int argc, char *argv[]) {
   init_sessions();
   init_file_transfers();
 
+  g_ssl_ctx = tls_create_server_ctx(cert_path, key_path);
+  if (!g_ssl_ctx) {
+    fprintf(stderr,
+            "[Server] Fatal: Could not initialize TLS 1.3 context "
+            "(cert='%s', key='%s'). Run 'make certs' to generate dev certs.\n",
+            cert_path, key_path);
+    return EXIT_FAILURE;
+  }
+
   if (db_init(DB_PATH) != 0) {
     fprintf(stderr, "[Server] Fatal: Could not initialize database %s\n",
             DB_PATH);
+    SSL_CTX_free(g_ssl_ctx);
+    g_ssl_ctx = NULL;
     return EXIT_FAILURE;
   }
 
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd < 0) {
     perror("socket");
+    SSL_CTX_free(g_ssl_ctx);
+    db_close();
     return EXIT_FAILURE;
   }
 
@@ -121,6 +199,8 @@ int main(int argc, char *argv[]) {
   if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
     perror("setsockopt");
     close(listen_fd);
+    SSL_CTX_free(g_ssl_ctx);
+    db_close();
     return EXIT_FAILURE;
   }
 
@@ -133,18 +213,23 @@ int main(int argc, char *argv[]) {
   if (bind(listen_fd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
     perror("bind");
     close(listen_fd);
+    SSL_CTX_free(g_ssl_ctx);
+    db_close();
     return EXIT_FAILURE;
   }
 
   if (listen(listen_fd, 10) < 0) {
     perror("listen");
     close(listen_fd);
+    SSL_CTX_free(g_ssl_ctx);
+    db_close();
     return EXIT_FAILURE;
   }
 
   printf("===================================================\n");
-  printf("   CHAT APPLICATION SERVER v2.0 (POSIX C - select)\n");
+  printf("   CHAT APPLICATION SERVER v2.0 (POSIX C + TLS 1.3)\n");
   printf("   Port:                   %d\n", port);
+  printf("   TLS Cert:               %s\n", cert_path);
   printf("   Max concurrent clients: %d\n", MAX_CLIENTS);
   printf("   Heartbeat interval:     %ds\n", HEARTBEAT_INTERVAL_SEC);
   printf("   Heartbeat timeout:      %ds\n", HEARTBEAT_TIMEOUT_SEC);
@@ -153,45 +238,46 @@ int main(int argc, char *argv[]) {
 
   // Vòng lặp sự kiện chính (Event Loop)
   while (g_running) {
-    // Phải dựng lại read_fds ở mỗi vòng vì select() sẽ ghi đè tập fd sau khi
-    // trả về
     fd_set read_fds;
+    fd_set write_fds;
     FD_ZERO(&read_fds);
+    FD_ZERO(&write_fds);
     FD_SET(listen_fd, &read_fds);
     int max_fd = listen_fd;
+    bool has_write_fds = false;
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
       if (g_clients[i].sockfd > 0) {
-        FD_SET(g_clients[i].sockfd, &read_fds);
+        if (!g_clients[i].tls_ready && g_clients[i].tls_want_write) {
+          FD_SET(g_clients[i].sockfd, &write_fds);
+          has_write_fds = true;
+        } else {
+          FD_SET(g_clients[i].sockfd, &read_fds);
+        }
         if (g_clients[i].sockfd > max_fd) {
           max_fd = g_clients[i].sockfd;
         }
       }
     }
 
-    // Trên Linux, select() có thể sửa lại giá trị timeout nên luôn phải gán lại
-    // trước khi gọi
     struct timeval timeout;
     timeout.tv_sec = SELECT_TIMEOUT_SEC;
     timeout.tv_usec = 0;
 
-    int activity = select(max_fd + 1, &read_fds, NULL, NULL, &timeout);
+    int activity = select(max_fd + 1, &read_fds,
+                          has_write_fds ? &write_fds : NULL, NULL, &timeout);
     if (activity < 0) {
       if (errno == EINTR)
-        continue; // Bị ngắt bởi tín hiệu (ví dụ Ctrl+C), quay lại kiểm tra
-                  // g_running
+        continue;
       perror("select");
       break;
     }
 
-    // Hết 5s không có gói tin nào -> tranh thủ quét heartbeat rồi chờ tiếp
     if (activity == 0) {
       check_heartbeats();
       continue;
     }
 
-    // Quét heartbeat cả khi server đang bận (đề phòng mạng đông khiến select()
-    // không bao giờ timeout)
     check_heartbeats();
 
     // 1. Có client mới gọi connect() tới listen_fd
@@ -209,55 +295,92 @@ int main(int argc, char *argv[]) {
           }
         }
         if (slot == -1) {
-          char msg[] = "ERROR Server is full\n";
-          send(new_fd, msg, strlen(msg), 0);
+          // Không gửi plaintext vì client đang chờ TLS handshake
           close(new_fd);
           printf(
               "[Server] Rejected incoming connection: MAX_CLIENTS reached\n");
         } else {
-          g_clients[slot].sockfd = new_fd;
-          g_clients[slot].addr = client_addr;
-          g_clients[slot].is_auth = false;
-          g_clients[slot].username[0] = '\0';
-          g_clients[slot].active_partner[0] = '\0';
-          g_clients[slot].recv_len = 0;
-          g_clients[slot].last_active = time(NULL);
-          g_clients[slot].ping_pending = false;
-          printf("[Server] New connection fd=%d from %s:%d (slot %d)\n", new_fd,
-                 inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port),
-                 slot);
-          send_to_fd(new_fd,
-                     "%s Welcome to Chat Server! Please REGISTER or LOGIN.",
-                     RESP_NOTICE);
+          if (tls_set_nonblocking(new_fd) < 0) {
+            perror("fcntl(O_NONBLOCK)");
+            close(new_fd);
+          } else {
+            SSL *ssl = SSL_new(g_ssl_ctx);
+            if (!ssl || SSL_set_fd(ssl, new_fd) != 1) {
+              tls_print_errors("SSL_new / SSL_set_fd");
+              if (ssl)
+                SSL_free(ssl);
+              close(new_fd);
+            } else {
+              g_clients[slot].sockfd = new_fd;
+              g_clients[slot].ssl = ssl;
+              g_clients[slot].tls_ready = false;
+              g_clients[slot].tls_want_write = false;
+              g_clients[slot].addr = client_addr;
+              g_clients[slot].is_auth = false;
+              g_clients[slot].username[0] = '\0';
+              g_clients[slot].active_partner[0] = '\0';
+              g_clients[slot].recv_len = 0;
+              g_clients[slot].last_active = time(NULL);
+              g_clients[slot].ping_pending = false;
+              printf("[Server] New connection fd=%d from %s:%d (slot %d) – "
+                     "starting TLS 1.3 handshake\n",
+                     new_fd, inet_ntoa(client_addr.sin_addr),
+                     ntohs(client_addr.sin_port), slot);
+              // Thử tiến hành bước đầu tiên của TLS handshake ngay lập tức
+              drive_tls_handshake(slot);
+            }
+          }
         }
       }
     }
 
-    // 2. Đọc dữ liệu từ các client đang có sẵn byte trong bộ đệm nhận của
-    // kernel
+    // 2. Xử lý TLS handshake đang dang dở hoặc đọc dữ liệu đã giải mã
     for (int i = 0; i < MAX_CLIENTS; i++) {
-      if (g_clients[i].sockfd > 0 && FD_ISSET(g_clients[i].sockfd, &read_fds)) {
-        ClientSession *session = &g_clients[i];
-        int space_left = BUFFER_SIZE - 1 - session->recv_len;
+      if (g_clients[i].sockfd <= 0)
+        continue;
 
-        // Client gửi 1 dòng dài hơn 4KB mà không có '\n' -> xả bỏ buffer để
-        // tránh tràn bộ nhớ
-        if (space_left <= 0) {
-          printf("[Server] Buffer overflow for fd=%d. Resetting buffer.\n",
-                 session->sockfd);
-          send_to_fd(session->sockfd, "%s Message too long", RESP_ERR);
-          session->recv_len = 0;
-          space_left = BUFFER_SIZE - 1;
+      ClientSession *session = &g_clients[i];
+
+      // 2a. Đang trong quá trình bắt tay TLS 1.3 non-blocking
+      if (!session->tls_ready) {
+        bool ready = session->tls_want_write
+                         ? FD_ISSET(session->sockfd, &write_fds)
+                         : FD_ISSET(session->sockfd, &read_fds);
+        if (ready) {
+          drive_tls_handshake(i);
         }
+        continue;
+      }
 
-        ssize_t bytes_read =
-            recv(session->sockfd, session->recv_buf + session->recv_len,
-                 space_left, 0);
-        if (bytes_read <= 0) {
-          // bytes_read == 0: client chủ động đóng kết nối; < 0: lỗi socket ->
-          // dọn sạch phiên
-          disconnect_client(i);
-        } else {
+      // 2b. Đã hoàn tất TLS -> đọc hết dữ liệu ở kernel lẫn internal buffer
+      // OpenSSL (SSL_pending) để tránh kẹt dữ liệu khi select() chờ lại.
+      if (FD_ISSET(session->sockfd, &read_fds)) {
+        do {
+          int space_left = BUFFER_SIZE - 1 - session->recv_len;
+
+          // Client gửi 1 dòng dài hơn 4KB mà không có '\n' -> xả bỏ buffer
+          if (space_left <= 0) {
+            printf("[Server] Buffer overflow for fd=%d. Resetting buffer.\n",
+                   session->sockfd);
+            send_to_fd(session->sockfd, "%s Message too long", RESP_ERR);
+            session->recv_len = 0;
+            space_left = BUFFER_SIZE - 1;
+          }
+
+          int bytes_read = SSL_read(
+              session->ssl, session->recv_buf + session->recv_len, space_left);
+          if (bytes_read <= 0) {
+            int ssl_err = SSL_get_error(session->ssl, bytes_read);
+            if (ssl_err == SSL_ERROR_WANT_READ ||
+                ssl_err == SSL_ERROR_WANT_WRITE) {
+              // Hết dữ liệu tạm thời trên non-blocking socket -> quay lại
+              // select()
+              break;
+            }
+            disconnect_client(i);
+            break;
+          }
+
           session->last_active = time(NULL);
           session->ping_pending = false;
 
@@ -265,9 +388,6 @@ int main(int argc, char *argv[]) {
           session->recv_buf[session->recv_len] = '\0';
 
           // Xử lý chống dính gói (sticky packet) và phân mảnh (fragmentation)
-          // của TCP: Vòng lặp cắt từng dòng kết thúc bằng '\n' để xử lý, phần
-          // byte dư chưa đủ dòng được dồn về đầu recv_buf bằng memmove() để
-          // ghép tiếp ở lần recv() sau.
           char *newline_pos;
           while ((newline_pos = memchr(session->recv_buf, '\n',
                                        session->recv_len)) != NULL) {
@@ -278,8 +398,6 @@ int main(int argc, char *argv[]) {
             memcpy(line, session->recv_buf, line_len);
             line[line_len] = '\0';
 
-            // Xóa '\r' nếu client chạy trên Windows / telnet gửi kiểu CRLF
-            // ("\r\n")
             if (line_len > 0 && line[line_len - 1] == '\r') {
               line[line_len - 1] = '\0';
             }
@@ -292,12 +410,12 @@ int main(int argc, char *argv[]) {
 
             handle_command(session, line);
 
-            // Nếu lệnh vừa xử lý là QUIT và đã đóng socket thì dừng vòng while
-            // ngay, tránh đụng vào session đã bị reset.
+            // Nếu lệnh vừa xử lý là QUIT và đã đóng socket thì dừng ngay
             if (session->sockfd == 0)
               break;
           }
-        }
+        } while (session->sockfd > 0 && session->ssl != NULL &&
+                 SSL_pending(session->ssl) > 0);
       }
     }
   }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import socket
+import ssl
 import time
 import subprocess
 import sys
@@ -20,14 +21,20 @@ def start_server():
                 os.remove(f)
             except Exception:
                 pass
+    cert_file = os.path.join(cwd, "certs", "server.crt")
+    if not os.path.exists(cert_file):
+        subprocess.run(["bash", "scripts/gen_certs.sh"], cwd=cwd, check=True)
     p = subprocess.Popen(SERVER_CMD, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.6)
     return p
 
 def connect_client():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.connect(("127.0.0.1", SERVER_PORT))
-    return s
+    cwd = "." if os.path.exists("./server") or os.path.exists("./Makefile") else "./chat-app"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(os.path.join(cwd, "certs", "server.crt"))
+    raw = socket.create_connection(("127.0.0.1", SERVER_PORT))
+    return ctx.wrap_socket(raw, server_hostname="127.0.0.1")
 
 def send_line(s, line):
     s.sendall((line + "\n").encode('utf-8'))

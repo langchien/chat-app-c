@@ -4,17 +4,21 @@
 #include "crypto_utils.h"
 #include "database.h"
 #include "protocol.h"
+#include "tls_utils.h"
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <sys/socket.h>
 #include <time.h>
 
-// Mỗi slot ứng với một kết nối TCP của client (sockfd == 0 nghĩa là slot đang
-// trống). Có recv_buf riêng để gom dữ liệu phân mảnh từ TCP cho đến khi gặp
-// '\n'.
+// Mỗi slot ứng với một kết nối TCP+TLS của client (sockfd == 0 nghĩa là slot
+// đang trống). Có recv_buf riêng để gom dữ liệu phân mảnh từ luồng TLS/TCP cho
+// đến khi gặp '\n'.
 typedef struct {
   int sockfd;
+  SSL *ssl;            // Phiên OpenSSL TLS 1.3 gắn với sockfd
+  bool tls_ready;      // true sau khi SSL_accept() hoàn tất
+  bool tls_want_write; // true khi handshake non-blocking cần đợi write_fds
   struct sockaddr_in addr;
   bool is_auth;
   char username[MAX_NAME_LEN];
@@ -23,7 +27,7 @@ typedef struct {
   char recv_buf[BUFFER_SIZE];
   int recv_len;
 
-  // Theo dõi trạng thái sống của kết nối cho cơ chế Heartbeat
+  // Theo dõi trạng thái sống của kết nối cho cơ chế Heartbeat & TLS timeout
   time_t last_active; // Thời điểm nhận byte cuối cùng từ client này
   bool ping_pending;  // Đã bắn PING đi và đang chờ client trả lời PONG
 } ClientSession;
@@ -61,12 +65,14 @@ typedef struct {
 extern ClientSession g_clients[MAX_CLIENTS];
 extern Group g_groups[MAX_GROUPS];
 extern FileTransferSession g_file_transfers[MAX_FILE_TRANSFERS];
+extern SSL_CTX *g_ssl_ctx;
 extern volatile sig_atomic_t
     g_running; // Cờ dừng vòng lặp chính an toàn khi nhận SIGINT/SIGTERM
 
 // Quản lý phiên & kết nối (session.c)
 void init_sessions(void);
 ClientSession *find_client_by_name(const char *username);
+ClientSession *find_client_by_fd(int fd);
 void send_to_fd(int fd, const char *fmt, ...);
 void broadcast_presence(const char *username, bool online, int exclude_fd);
 void disconnect_client(int index);

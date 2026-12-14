@@ -1,6 +1,6 @@
-// Xử lý tầng mạng phía Client: gửi lệnh lên server, truyền/nhận file bất đồng
-// bộ theo từng chunk Base64, kiểm tra toàn vẹn SHA-256 và hiển thị ảnh BMP trực
-// tiếp lên terminal bằng ANSI TrueColor.
+// Xử lý tầng mạng phía Client: gửi lệnh lên server qua kênh TLS 1.3, truyền/
+// nhận file bất đồng bộ theo từng chunk Base64, kiểm tra toàn vẹn SHA-256 và
+// hiển thị ảnh BMP trực tiếp lên terminal bằng ANSI TrueColor.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,13 +29,30 @@ static void ensure_download_dir(void) {
 #endif
 }
 
-// Đóng gói lệnh kết thúc bằng '\n' rồi đẩy lên socket server
+// Đóng gói lệnh kết thúc bằng '\n' rồi đẩy qua kênh mã hóa TLS 1.3
 void send_to_server(const char *cmd) {
-  if (g_sockfd < 0 || !cmd)
+  if (!g_ssl || g_sockfd < 0 || !cmd)
     return;
   char buf[BUFFER_SIZE + 64];
   snprintf(buf, sizeof(buf), "%s\n", cmd);
-  send(g_sockfd, buf, strlen(buf), 0);
+  tls_write_all(g_ssl, buf, strlen(buf));
+}
+
+// Đóng phiên TLS, giải phóng SSL/SSL_CTX và đóng TCP socket sạch sẽ
+void client_close_connection(void) {
+  if (g_ssl) {
+    SSL_shutdown(g_ssl);
+    SSL_free(g_ssl);
+    g_ssl = NULL;
+  }
+  if (g_sockfd >= 0) {
+    close(g_sockfd);
+    g_sockfd = -1;
+  }
+  if (g_ssl_ctx) {
+    SSL_CTX_free(g_ssl_ctx);
+    g_ssl_ctx = NULL;
+  }
 }
 
 // ---- Luồng GỬI file: start_file_send() -> chờ server trả FILE_READY ->

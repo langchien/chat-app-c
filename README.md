@@ -39,10 +39,11 @@ chat-app-c/
 
 ```bash
 # 1. Cài đặt thư viện phụ thuộc (Ubuntu/Debian)
-sudo apt update && sudo apt install -y build-essential libsqlite3-dev python3
+sudo apt-get update && sudo apt-get install -y build-essential libsqlite3-dev libssl-dev python3
 
-# 2. Biên dịch mã nguồn
-make clean && make
+# 2. Biên dịch mã nguồn & tạo chứng chỉ TLS
+make clean && make all
+make certs
 
 # 3. Khởi động Server (Terminal 1)
 ./server 8080

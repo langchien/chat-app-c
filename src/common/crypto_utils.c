@@ -33,7 +33,7 @@ static const uint32_t K[64] = {
 // Hàm nén 1 block đúng 64 byte (512 bit) vào 8 thanh ghi trạng thái ctx->state.
 // SHA-256 quy ước big-endian nên phải ghép từng nhóm 4 byte thành uint32_t theo
 // thứ tự cao->thấp.
-static void sha256_transform(SHA256_CTX *ctx, const uint8_t data[64]) {
+static void sha256_transform(ChatSHA256Ctx *ctx, const uint8_t data[64]) {
   uint32_t W[64];
   uint32_t a, b, c, d, e, f, g, h;
   int i;
@@ -81,7 +81,7 @@ static void sha256_transform(SHA256_CTX *ctx, const uint8_t data[64]) {
 
 // Khởi tạo giá trị IV ban đầu của SHA-256 (phần thập phân căn bậc hai của 8 số
 // nguyên tố đầu)
-void sha256_init(SHA256_CTX *ctx) {
+void sha256_init(ChatSHA256Ctx *ctx) {
   if (!ctx)
     return;
   ctx->state[0] = 0x6a09e667;
@@ -97,7 +97,7 @@ void sha256_init(SHA256_CTX *ctx) {
 
 // Đẩy thêm dữ liệu vào bộ băm. Nếu gom đủ 64 byte thì nén ngay, phần lẻ giữ lại
 // trong ctx->buffer.
-void sha256_update(SHA256_CTX *ctx, const uint8_t *data, size_t len) {
+void sha256_update(ChatSHA256Ctx *ctx, const uint8_t *data, size_t len) {
   if (!ctx || !data || len == 0)
     return;
   size_t buffer_idx = (size_t)(ctx->count % SHA256_BLOCK_SIZE);
@@ -123,7 +123,7 @@ void sha256_update(SHA256_CTX *ctx, const uint8_t *data, size_t len) {
 
 // Hoàn tất băm: thêm padding chuẩn SHA-256 (bit 1 -> 0x80, đệm 0x00 cho đủ mod
 // 64 == 56, rồi chèn tổng số bit dạng big-endian 64-bit vào 8 byte cuối cùng).
-void sha256_final(SHA256_CTX *ctx, uint8_t digest[SHA256_DIGEST_SIZE]) {
+void sha256_final(ChatSHA256Ctx *ctx, uint8_t digest[SHA256_DIGEST_SIZE]) {
   if (!ctx || !digest)
     return;
   uint64_t total_bits = ctx->count * 8;
@@ -167,7 +167,7 @@ void sha256_digest_to_hex(const uint8_t digest[SHA256_DIGEST_SIZE],
 
 void sha256_hash_bytes(const uint8_t *data, size_t len,
                        uint8_t digest[SHA256_DIGEST_SIZE]) {
-  SHA256_CTX ctx;
+  ChatSHA256Ctx ctx;
   sha256_init(&ctx);
   if (data && len > 0) {
     sha256_update(&ctx, data, len);
@@ -229,7 +229,7 @@ void hash_password(const char *password, const char *salt_hex,
                    char hash_hex[SHA256_HEX_LEN + 1]) {
   if (!hash_hex)
     return;
-  SHA256_CTX ctx;
+  ChatSHA256Ctx ctx;
   uint8_t digest[SHA256_DIGEST_SIZE];
   sha256_init(&ctx);
   if (password) {
@@ -273,7 +273,7 @@ int sha256_file(const char *filepath, char hex_out[SHA256_HEX_LEN + 1]) {
   if (!fp)
     return -1;
 
-  SHA256_CTX ctx;
+  ChatSHA256Ctx ctx;
   sha256_init(&ctx);
 
   uint8_t buf[4096];

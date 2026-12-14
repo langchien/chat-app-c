@@ -3,6 +3,7 @@
 
 #include "crypto_utils.h"
 #include "protocol.h"
+#include "tls_utils.h"
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -17,8 +18,10 @@
 #define COLOR_CYAN "\033[36m"
 #define COLOR_WHITE "\033[37m"
 
-// Trạng thái phiên làm việc hiện tại ở phía client
+// Trạng thái phiên làm việc & kênh TLS 1.3 hiện tại ở phía client
 extern int g_sockfd;
+extern SSL *g_ssl;
+extern SSL_CTX *g_ssl_ctx;
 extern char g_username[MAX_NAME_LEN];
 extern char g_chat_partner[MAX_NAME_LEN];
 extern bool g_logged_in;
@@ -53,8 +56,9 @@ void show_help(void);
 void handle_server_line(char *line);
 void handle_user_input(char *raw_input);
 
-// Gửi lệnh lên server (net_handler.c)
+// Gửi lệnh lên server & đóng kết nối TLS sạch sẽ (net_handler.c)
 void send_to_server(const char *cmd);
+void client_close_connection(void);
 
 // Phiên gửi file bất đồng bộ: mỗi vòng select() thấy socket sẵn sàng ghi thì
 // đọc tiếp 1 chunk từ fp gửi đi

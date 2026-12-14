@@ -1,6 +1,6 @@
-// Quản lý danh sách phiên kết nối (ClientSession), gửi gói tin theo dòng,
-// phát sóng trạng thái online/offline và dọn dẹp tài nguyên khi client ngắt kết
-// nối.
+// Quản lý danh sách phiên kết nối (ClientSession), gửi gói tin theo dòng qua
+// kênh TLS 1.3, phát sóng trạng thái online/offline và dọn dẹp tài nguyên sạch
+// sẽ khi client ngắt kết nối.
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -32,14 +32,27 @@ ClientSession *find_client_by_name(const char *username) {
   return NULL;
 }
 
+ClientSession *find_client_by_fd(int fd) {
+  if (fd <= 0)
+    return NULL;
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (g_clients[i].sockfd == fd) {
+      return &g_clients[i];
+    }
+  }
+  return NULL;
+}
+
 // Format chuỗi giống printf, tự động gắn '\n' ở cuối (đúng chuẩn framing của
-// giao thức) rồi đẩy ra socket. Lưu ý: send() ở đây gọi 1 lần trên blocking
-// socket và chưa xử lý trường hợp gửi thiếu byte (partial send); nếu sau này
-// tối ưu cho tải cao thì nên chuyển sang non-blocking + hàng đợi gửi riêng cho
-// từng session.
+// giao thức) rồi đẩy qua kênh mã hóa TLS 1.3 của phiên tương ứng với fd.
 void send_to_fd(int fd, const char *fmt, ...) {
   if (fd <= 0)
     return;
+
+  ClientSession *session = find_client_by_fd(fd);
+  if (!session || !session->ssl || !session->tls_ready)
+    return;
+
   char buf[BUFFER_SIZE];
   va_list args;
   va_start(args, fmt);
@@ -51,7 +64,8 @@ void send_to_fd(int fd, const char *fmt, ...) {
     buf[len++] = '\n';
     buf[len] = '\0';
   }
-  send(fd, buf, len, 0);
+
+  tls_write_all(session->ssl, buf, len);
 }
 
 // Báo cho tất cả user đã đăng nhập khác (trừ exclude_fd) biết một user vừa
@@ -69,9 +83,8 @@ void broadcast_presence(const char *username, bool online, int exclude_fd) {
   }
 }
 
-// Gom toàn bộ logic dọn dẹp 1 client về một chỗ để tránh rò rỉ file descriptor
-// (FD leak) hoặc để sót trạng thái "ma" trong chat 1-1, nhóm và phiên truyền
-// file.
+// Gom toàn bộ logic dọn dẹp 1 client về một chỗ để tránh rò rỉ bộ nhớ OpenSSL
+// (SSL*), rò rỉ file descriptor (FD leak) hoặc để sót trạng thái "ma".
 void disconnect_client(int index) {
   ClientSession *session = &g_clients[index];
   if (session->sockfd <= 0)
@@ -118,9 +131,20 @@ void disconnect_client(int index) {
     broadcast_presence(session->username, false, session->sockfd);
   }
 
+  // Đóng kênh TLS sạch sẽ và giải phóng SSL* trước khi đóng socket
+  if (session->ssl) {
+    if (session->tls_ready) {
+      SSL_shutdown(session->ssl);
+    }
+    SSL_free(session->ssl);
+    session->ssl = NULL;
+  }
+
   // Đóng socket và trả slot về 0 để accept() có thể tái sử dụng
   close(session->sockfd);
   session->sockfd = 0;
+  session->tls_ready = false;
+  session->tls_want_write = false;
   session->is_auth = false;
   session->username[0] = '\0';
   session->active_partner[0] = '\0';

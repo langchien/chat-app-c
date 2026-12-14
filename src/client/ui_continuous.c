@@ -750,7 +750,7 @@ void ui_process_key(void) {
     ui_cleanup();
     printf("\nĐang thoát...\n");
     send_to_server(CMD_QUIT);
-    close(g_sockfd);
+    client_close_connection();
     exit(EXIT_SUCCESS);
   }
 
@@ -1165,7 +1165,7 @@ void handle_user_input(char *raw_input) {
       ui_cleanup();
       printf("%sTạm biệt! Đang ngắt kết nối...%s\n", COLOR_YELLOW, COLOR_RESET);
       send_to_server(CMD_QUIT);
-      close(g_sockfd);
+      client_close_connection();
       exit(EXIT_SUCCESS);
     }
 

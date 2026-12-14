@@ -9,6 +9,11 @@ storage/chat_server.db
 storage/server_uploads/
 storage/client_downloads/
 
+# TLS certificates and private keys (never commit private keys)
+certs/*.key
+certs/*.crt
+certs/*.pem
+
 # User data
 users.txt
 

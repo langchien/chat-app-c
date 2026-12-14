@@ -19,6 +19,7 @@ echo "============================================================"
 echo "[1/4] Biên dịch dự án với cờ -g -O0..."
 make clean
 make CFLAGS="-Wall -Wextra -g -O0 -I include"
+[ -f certs/server.crt ] || ./scripts/gen_certs.sh
 
 # Check if valgrind is installed
 if ! command -v valgrind &> /dev/null; then

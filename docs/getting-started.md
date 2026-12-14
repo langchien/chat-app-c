@@ -10,23 +10,23 @@ Dự án được phát triển bằng ngôn ngữ **C (C99/C11)** với kiến 
 
 ### Trên Ubuntu / Debian / Linux Mint:
 ```bash
-sudo apt update
-sudo apt install -y build-essential libsqlite3-dev python3 git
+sudo apt-get update && sudo apt-get install -y build-essential libsqlite3-dev libssl-dev python3 git
 ```
 *Gói cài đặt:*
 - `build-essential`: Bao gồm `gcc`, `make` và các công cụ biên dịch tiêu chuẩn.
 - `libsqlite3-dev`: Header `<sqlite3.h>` và thư viện liên kết SQLite3 (bắt buộc cho module CSDL).
+- `libssl-dev`: Header OpenSSL (`<openssl/ssl.h>`, `<openssl/x509v3.h>`) và thư viện `-lssl -lcrypto` (bắt buộc cho mã hóa TLS 1.3 & SHA-256).
 - `python3`: Chạy các bộ kịch bản kiểm thử tự động.
 - `git`: Công cụ quản lý mã nguồn.
 
 ### Trên Fedora / RHEL / CentOS:
 ```bash
-sudo dnf install -y gcc make sqlite-devel python3 git
+sudo dnf install -y gcc make sqlite-devel openssl-devel python3 git
 ```
 
 ### Trên Arch Linux / Manjaro:
 ```bash
-sudo pacman -Syu --needed base-devel sqlite python git
+sudo pacman -Syu --needed base-devel sqlite openssl python git
 ```
 
 ### Dành cho người dùng Windows:
@@ -36,7 +36,7 @@ sudo pacman -Syu --needed base-devel sqlite python git
    wsl --install -d Ubuntu
    ```
 2. Khởi động lại máy (nếu được yêu cầu), sau đó mở ứng dụng **Ubuntu** từ Start Menu.
-3. Chạy lệnh cài đặt của Ubuntu ở trên (`sudo apt update && sudo apt install -y build-essential libsqlite3-dev python3 git`).
+3. Chạy lệnh cài đặt của Ubuntu ở trên (`sudo apt-get update && sudo apt-get install -y build-essential libsqlite3-dev libssl-dev python3 git`).
 4. Truy cập vào thư mục mã nguồn dự án thông qua đường dẫn mount của WSL (ví dụ: `/mnt/p/C++/chat-app-c` nếu source code nằm ở ổ `P:`).
 
 ---
@@ -85,15 +85,17 @@ mkdir -p storage
 
 Dự án được biên dịch thông qua `Makefile` với các cờ kiểm soát chất lượng code nghiêm ngặt (`-Wall -Wextra -Werror -g -O2`).
 
-### Lệnh biên dịch:
+### Lệnh biên dịch & tạo chứng chỉ TLS:
 ```bash
-make clean && make
+make clean && make all
+make certs
 ```
 
 ### Kết quả đầu ra:
 Sau khi biên dịch thành công, hai tệp thực thi sẽ xuất hiện ở thư mục gốc:
 - `server`: Chương trình máy chủ điều phối tin nhắn và CSDL.
 - `client`: Chương trình giao diện người dùng (Continuous TUI).
+- `certs/server.crt`, `certs/server.key`: Chứng chỉ và khóa riêng tư tự ký cho kết nối TLS 1.3 (tạo bởi `make certs`).
 
 *(Nếu muốn biên dịch riêng từng phần: `make server` hoặc `make client`).*
 

@@ -20,12 +20,12 @@ typedef struct {
   uint64_t count;    // Tổng số byte đã đưa vào (dùng cho padding ở bước cuối)
   uint8_t buffer[SHA256_BLOCK_SIZE]; // Gom đủ 64 byte thì mới chạy hàm nén
                                      // transform
-} SHA256_CTX;
+} ChatSHA256Ctx;
 
 // API SHA-256 mức thấp: init -> gọi update nhiều lần -> final
-void sha256_init(SHA256_CTX *ctx);
-void sha256_update(SHA256_CTX *ctx, const uint8_t *data, size_t len);
-void sha256_final(SHA256_CTX *ctx, uint8_t digest[SHA256_DIGEST_SIZE]);
+void sha256_init(ChatSHA256Ctx *ctx);
+void sha256_update(ChatSHA256Ctx *ctx, const uint8_t *data, size_t len);
+void sha256_final(ChatSHA256Ctx *ctx, uint8_t digest[SHA256_DIGEST_SIZE]);
 
 // Hàm tiện ích băm nhanh mảng byte hoặc chuỗi
 void sha256_hash_bytes(const uint8_t *data, size_t len,

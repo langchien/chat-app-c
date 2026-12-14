@@ -13,6 +13,7 @@ Task 6.2:
 """
 
 import socket
+import ssl
 import threading
 import time
 import subprocess
@@ -38,9 +39,22 @@ def start_server():
                 os.remove(f)
             except Exception:
                 pass
+    cert_file = os.path.join(cwd, "certs", "server.crt")
+    if not os.path.exists(cert_file):
+        subprocess.run(["bash", "scripts/gen_certs.sh"], cwd=cwd, check=True)
     p = subprocess.Popen(SERVER_CMD, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.6)
     return p
+
+def create_tls_socket(timeout=3.0):
+    cwd = "." if os.path.exists("./server") or os.path.exists("./Makefile") else "./chat-app"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(os.path.join(cwd, "certs", "server.crt"))
+    raw = socket.create_connection(("127.0.0.1", SERVER_PORT), timeout=timeout)
+    s = ctx.wrap_socket(raw, server_hostname="127.0.0.1")
+    s.settimeout(timeout)
+    return s
 
 def worker_thread(client_id, should_disconnect_abruptly):
     global success_count, error_count
@@ -48,9 +62,7 @@ def worker_thread(client_id, should_disconnect_abruptly):
     password = f"pass_{client_id}"
 
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(3.0)
-        s.connect(("127.0.0.1", SERVER_PORT))
+        s = create_tls_socket(3.0)
 
         # 1. Register & Login
         s.sendall(f"REGISTER {username} {password}\n".encode('utf-8'))
@@ -121,9 +133,7 @@ def run_stress_test():
 
         # 4. Verify server is still alive and responsive after 50% abrupt drops
         print("\n[4/4] Kiểm tra phản hồi của Server sau đợt ngắt kết nối đột ngột...")
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.settimeout(2.0)
-        probe.connect(("127.0.0.1", SERVER_PORT))
+        probe = create_tls_socket(2.0)
         probe.sendall(b"LOGIN alice 123456\n")
         data = probe.recv(1024).decode('utf-8', errors='ignore')
         assert "LOGIN_OK" in data, "Server bị treo hoặc sập sau stress test!"
