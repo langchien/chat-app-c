@@ -187,6 +187,47 @@ static void ui_redraw_header(void) {
   printf("\033[0m");
 }
 
+// In 1 dòng vào khung chat với độ rộng tối đa max_cols cột hiển thị,
+// bỏ qua mã ANSI và in bù khoảng trắng để xóa sạch ký tự cũ còn sót.
+static void ui_print_chat_line(const char *text, int max_cols) {
+  int visible_cols = 0;
+  const unsigned char *p = (const unsigned char *)text;
+
+  while (*p && visible_cols < max_cols) {
+    // Giữ nguyên chuỗi escape ANSI (\033[...m) nhưng không cộng vào số cột
+    if (*p == '\033' && *(p + 1) == '[') {
+      putchar(*p++);
+      putchar(*p++);
+      while (*p && !((*p >= '@' && *p <= '~'))) {
+        putchar(*p++);
+      }
+      if (*p)
+        putchar(*p++);
+      continue;
+    }
+
+    // In trọn 1 ký tự UTF-8 (1–4 byte) và tính 1 cột hiển thị
+    int char_bytes = 1;
+    if ((*p & 0xE0) == 0xC0)
+      char_bytes = 2;
+    else if ((*p & 0xF0) == 0xE0)
+      char_bytes = 3;
+    else if ((*p & 0xF8) == 0xF0)
+      char_bytes = 4;
+
+    for (int k = 0; k < char_bytes && *p; k++) {
+      putchar(*p++);
+    }
+    visible_cols++;
+  }
+
+  // Reset màu trước khi in khoảng trắng bù (tránh kéo dài nền đảo màu \033[7m)
+  printf("\033[0m");
+  for (int c = visible_cols; c < max_cols; c++) {
+    putchar(' ');
+  }
+}
+
 static void ui_redraw_chat(void) {
   int chat_w = get_chat_width();
   int chat_h = get_chat_height();
@@ -206,10 +247,10 @@ static void ui_redraw_chat(void) {
 
     int log_idx = start_idx + i;
     if (log_idx < end_idx && log_idx >= 0 && log_idx < total) {
-      printf("%s", g_chat_log[log_idx].text);
+      ui_print_chat_line(g_chat_log[log_idx].text, chat_w - 1);
+    } else {
+      printf("\033[0m%*s", chat_w - 1, "");
     }
-
-    printf("\033[%d;%dH", row, chat_w);
   }
 
   if (g_scroll_offset > 0) {
